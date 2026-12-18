@@ -1,328 +1,240 @@
 package com.example.voicerecorder
 
-import android.Manifest
-import android.app.Notification
-import android.app.NotificationChannel
-import android.app.NotificationManager
-import android.app.Service
-import android.content.ContentValues
+import android.app.*
+import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
-import android.media.MediaRecorder
-import android.net.Uri
+import android.media.*
 import android.os.Build
-import android.os.Environment
-import android.os.Handler
 import android.os.IBinder
-import android.os.Looper
-import android.os.ParcelFileDescriptor
 import android.os.PowerManager
-import android.provider.MediaStore
 import androidx.core.app.NotificationCompat
 import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
+import java.util.*
+import kotlin.concurrent.thread
+import kotlin.math.log10
+import kotlin.math.sqrt
 
 class VoiceRecorderService : Service() {
-
     companion object {
-        const val CHANNEL_ID = "voice_recorder_channel"
-        const val NOTIF_ID = 101
-        const val ACTION_START = "ACTION_START"
-        const val ACTION_STOP = "ACTION_STOP"
-        const val EXTRA_THRESHOLD = "EXTRA_THRESHOLD"
-        const val EXTRA_SILENCE_MS = "EXTRA_SILENCE_MS"
-        const val ACTION_STATUS = "com.example.voicerecorder.STATUS"
-        const val ACTION_RECORDING_SAVED = "com.example.voicerecorder.SAVED"
+        const val ACTION_STOP = "com.example.voicerecorder.STOP"
+        const val CHANNEL_ID = "recorder_fg"
+        const val NOTIF_ID = 1001
     }
 
-    private val handler = Handler(Looper.getMainLooper())
-    private var recorder: MediaRecorder? = null
-    private var pfd: ParcelFileDescriptor? = null
-    private var pendingUri: Uri? = null
-    private var currentFallbackFile: File? = null
-
-    private var isMonitoring = false
-    private var isRecordingClip = false
-    private var lastVoiceTime = 0L
-    private var clipStartTime = 0L
-    private var savedCount = 0
-
-    private var voiceThreshold = 1200
-    private var silenceTimeoutMs = 2000L
+    @Volatile private var running = false
+    private var worker: Thread? = null
+    private var outputDir: File? = null
     private var wakeLock: PowerManager.WakeLock? = null
 
-    override fun onBind(intent: Intent?): IBinder? = null
+    private val thresholdDb = -45.0
+    private val silenceMs = 2000L
+    private val confirmMs = 150L
+
+    override fun onCreate() {
+        super.onCreate()
+        outputDir = File(filesDir, "recordings").apply { mkdirs() }
+        createChannel()
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
-            stopMonitoring()
-            broadcastStatus("في وضع الاستعداد", false, 0)
             stopSelf()
             return START_NOT_STICKY
         }
-
-        voiceThreshold = (intent?.getIntExtra(EXTRA_THRESHOLD, 1200) ?: 1200).coerceAtLeast(300)
-        silenceTimeoutMs = (intent?.getLongExtra(EXTRA_SILENCE_MS, 2000L) ?: 2000L).coerceAtLeast(800L)
-
-        createNotificationChannel()
-        startForeground(NOTIF_ID, buildNotification("يراقب الغرفة... بانتظار صوت"))
-
-        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            updateNotification("خطأ: صلاحية الميكروفون غير ممنوحة")
-            broadcastStatus("تم رفض إذن الميكروفون", false, savedCount)
-            stopSelf()
-            return START_NOT_STICKY
+        if (!running) {
+            running = true
+            startForeground(NOTIF_ID, buildNotification())
+            acquireWakeLock()
+            worker = thread(name = "rec-worker") { loop() }
         }
-
-        acquireWakeLock()
-
-        if (!isMonitoring) {
-            isMonitoring = true
-            handler.removeCallbacks(monitorLoop)
-            handler.post(monitorLoop)
-        }
-
-        broadcastStatus("يراقب الغرفة (خلفية)", true, savedCount)
         return START_STICKY
     }
 
     private fun acquireWakeLock() {
-        if (wakeLock?.isHeld == true) return
-        val pm = getSystemService(POWER_SERVICE) as PowerManager
-        wakeLock = pm.newWakeLock(
-            PowerManager.PARTIAL_WAKE_LOCK,
-            "SmartVoiceRecorder::MicWakeLock"
-        ).apply {
-            acquire(12 * 60 * 60 * 1000L)
-        }
+        try {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "voicerec:wl")
+            wakeLock?.acquire(10 * 60 * 60 * 1000L)
+        } catch (_: Exception) {}
     }
 
-    private val monitorLoop = object : Runnable {
-        override fun run() {
-            if (!isMonitoring) return
+    private fun loop() {
+        val sampleRate = 44100
+        val minBuf = AudioRecord.getMinBufferSize(
+            sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
+        )
+        val bufSize = maxOf(minBuf * 2, 8192)
 
-            val amplitude = try {
-                if (isRecordingClip) recorder?.maxAmplitude ?: 0 else sampleAmbientNoise()
-            } catch (_: Exception) {
-                0
-            }
-
-            val now = System.currentTimeMillis()
-            val voiceDetected = amplitude >= voiceThreshold
-
-            if (voiceDetected) {
-                lastVoiceTime = now
-                if (!isRecordingClip) {
-                    startNewClip(now)
-                }
-            } else if (isRecordingClip) {
-                val silentFor = now - lastVoiceTime
-                val clipDuration = now - clipStartTime
-                if (silentFor >= silenceTimeoutMs && clipDuration >= 900L) {
-                    finalizeClip()
-                }
-            }
-
-            handler.postDelayed(this, 180L)
+        val recorder = AudioRecord(
+            MediaRecorder.AudioSource.MIC, sampleRate,
+            AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, bufSize
+        )
+        if (recorder.state != AudioRecord.STATE_INITIALIZED) {
+            stopSelf(); return
         }
-    }
+        recorder.startRecording()
+        val buf = ShortArray(bufSize / 2)
 
-    private fun sampleAmbientNoise(): Int {
-        // قياس سريع لمستوى الصوت عند عدم التسجيل باستخدام ملف مؤقت يُحذف فوراً
-        val tempFile = File(cacheDir, "probe.3gp")
-        var probe: MediaRecorder? = null
-        return try {
-            probe = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                MediaRecorder(this)
-            } else {
-                @Suppress("DEPRECATION")
-                MediaRecorder()
-            }
-            probe.apply {
-                setAudioSource(MediaRecorder.AudioSource.MIC)
-                setOutputFormat(MediaRecorder.OutputFormat.THREE_GPP)
-                setAudioEncoder(MediaRecorder.AudioEncoder.AMR_NB)
-                setOutputFile(tempFile.absolutePath)
-                prepare()
-                start()
-            }
-            Thread.sleep(110L)
-            val amp = try {
-                probe.maxAmplitude
-            } catch (_: Exception) {
-                0
-            }
-            amp
-        } catch (_: Exception) {
-            0
-        } finally {
-            try { probe?.stop() } catch (_: Exception) {}
-            try { probe?.release() } catch (_: Exception) {}
-            try { tempFile.delete() } catch (_: Exception) {}
-        }
-    }
-
-    private fun startNewClip(now: Long) {
-        releaseRecorderOnly(discard = true)
-
-        val stamp = SimpleDateFormat("yyyy-MM-dd_HH-mm-ss", Locale.US).format(Date(now))
-        val fileName = "REC_$stamp.mp4"
+        var encoder: AacEncoder? = null
+        var aboveStart = 0L
+        var belowStart = 0L
 
         try {
-            val mr = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                MediaRecorder(this)
-            } else {
-                @Suppress("DEPRECATION")
-                MediaRecorder()
-            }
+            while (running) {
+                val n = recorder.read(buf, 0, buf.size)
+                if (n <= 0) continue
 
-            mr.apply {
-                setAudioSource(MediaRecorder.AudioSource.MIC)
-                setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
-                setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
-                setAudioSamplingRate(44100)
-                setAudioEncodingBitRate(128000)
+                val db = calcDb(buf, n)
+                val now = System.currentTimeMillis()
 
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    val values = ContentValues().apply {
-                        put(MediaStore.Audio.Media.DISPLAY_NAME, fileName)
-                        put(MediaStore.Audio.Media.MIME_TYPE, "audio/mp4")
-                        put(
-                            MediaStore.Audio.Media.RELATIVE_PATH,
-                            "${Environment.DIRECTORY_MUSIC}/SmartVoiceRecorder"
-                        )
-                        put(MediaStore.Audio.Media.IS_PENDING, 1)
+                if (db > thresholdDb) {
+                    belowStart = 0L
+                    if (encoder == null) {
+                        if (aboveStart == 0L) aboveStart = now
+                        else if (now - aboveStart >= confirmMs) {
+                            val file = File(outputDir, makeName(now))
+                            encoder = AacEncoder(file, sampleRate)
+                            aboveStart = 0L
+                        }
                     }
-                    val uri = contentResolver.insert(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, values)
-                        ?: throw IllegalStateException("تعذر إنشاء ملف في MediaStore")
-                    val descriptor = contentResolver.openFileDescriptor(uri, "w")
-                        ?: throw IllegalStateException("تعذر فتح الملف للكتابة")
-                    pendingUri = uri
-                    pfd = descriptor
-                    currentFallbackFile = null
-                    setOutputFile(descriptor.fileDescriptor)
                 } else {
-                    val dir = File(
-                        Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC),
-                        "SmartVoiceRecorder"
-                    ).apply { mkdirs() }
-                    val outFile = File(dir, fileName)
-                    pendingUri = null
-                    pfd = null
-                    currentFallbackFile = outFile
-                    setOutputFile(outFile.absolutePath)
+                    aboveStart = 0L
+                    if (encoder != null) {
+                        if (belowStart == 0L) belowStart = now
+                        else if (now - belowStart >= silenceMs) {
+                            encoder.finish()
+                            encoder = null
+                            belowStart = 0L
+                        }
+                    }
                 }
 
-                prepare()
-                start()
+                encoder?.encode(buf, n)
             }
-
-            recorder = mr
-            isRecordingClip = true
-            clipStartTime = now
-            lastVoiceTime = now
-            updateNotification("يسجّل مقطعاً جديداً: $fileName")
-            broadcastStatus("يسجّل الآن ($fileName)", true, savedCount)
         } catch (e: Exception) {
-            isRecordingClip = false
-            releaseRecorderOnly(discard = true)
-            updateNotification("خطأ تسجيل: ${e.message ?: "الميكروفون مشغول"}")
+            e.printStackTrace()
+        } finally {
+            try { recorder.stop() } catch (_: Exception) {}
+            try { recorder.release() } catch (_: Exception) {}
+            try { encoder?.finish() } catch (_: Exception) {}
         }
     }
 
-    private fun finalizeClip() {
-        releaseRecorderOnly(discard = false)
-        isRecordingClip = false
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && pendingUri != null) {
-            try {
-                val done = ContentValues().apply {
-                    put(MediaStore.Audio.Media.IS_PENDING, 0)
-                }
-                contentResolver.update(pendingUri!!, done, null, null)
-                savedCount++
-                sendBroadcast(Intent(ACTION_RECORDING_SAVED).apply { setPackage(packageName) })
-            } catch (_: Exception) {
-            }
-        } else if (currentFallbackFile != null && currentFallbackFile!!.exists() && currentFallbackFile!!.length() > 512) {
-            savedCount++
-            sendBroadcast(Intent(ACTION_RECORDING_SAVED).apply { setPackage(packageName) })
+    private fun calcDb(buf: ShortArray, n: Int): Double {
+        var sum = 0.0
+        for (i in 0 until n) {
+            val s = buf[i] / 32768.0
+            sum += s * s
         }
-
-        pendingUri = null
-        currentFallbackFile = null
-        updateNotification("تم الحفظ ($savedCount) • بانتظار الصوت التالي")
-        broadcastStatus("يراقب الغرفة • محفوظ: $savedCount", true, savedCount)
+        val rms = sqrt(sum / n)
+        return 20.0 * log10(rms + 1e-12)
     }
 
-    private fun releaseRecorderOnly(discard: Boolean) {
-        try { recorder?.stop() } catch (_: Exception) {}
-        try { recorder?.release() } catch (_: Exception) {}
-        recorder = null
-
-        try { pfd?.close() } catch (_: Exception) {}
-        pfd = null
-
-        if (discard) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && pendingUri != null) {
-                try { contentResolver.delete(pendingUri!!, null, null) } catch (_: Exception) {}
-            } else {
-                try { currentFallbackFile?.delete() } catch (_: Exception) {}
-            }
-            pendingUri = null
-            currentFallbackFile = null
-        }
+    private fun makeName(ts: Long): String {
+        val sdf = SimpleDateFormat("yyyy-MM-dd_HH-mm-ss", Locale.US)
+        return "rec_${sdf.format(Date(ts))}.mp4"
     }
 
-    private fun stopMonitoring() {
-        isMonitoring = false
-        handler.removeCallbacks(monitorLoop)
-        if (isRecordingClip) {
-            finalizeClip()
-        } else {
-            releaseRecorderOnly(discard = true)
-        }
-        wakeLock?.let { if (it.isHeld) it.release() }
-        wakeLock = null
-    }
-
-    private fun broadcastStatus(text: String, active: Boolean, count: Int) {
-        sendBroadcast(Intent(ACTION_STATUS).apply {
-            setPackage(packageName)
-            putExtra("status", text)
-            putExtra("active", active)
-            putExtra("count", count)
-        })
-    }
-
-    private fun createNotificationChannel() {
+    private fun createChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                "مراقبة وتسجيل الصوت",
+            val ch = NotificationChannel(
+                CHANNEL_ID, "Voice Recorder",
                 NotificationManager.IMPORTANCE_LOW
             )
-            getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+            (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
+                .createNotificationChannel(ch)
         }
     }
 
-    private fun buildNotification(text: String): Notification {
+    private fun buildNotification(): Notification {
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("مسجل الصوت الذكي")
-            .setContentText(text)
-            .setSmallIcon(R.drawable.ic_voice_badge)
+            .setContentTitle("مسجل الصوت يعمل")
+            .setContentText("يستمع لأي صوت في الغرفة...")
+            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setOngoing(true)
             .build()
     }
 
-    private fun updateNotification(text: String) {
-        getSystemService(NotificationManager::class.java).notify(NOTIF_ID, buildNotification(text))
+    override fun onDestroy() {
+        running = false
+        try { worker?.join(3000) } catch (_: Exception) {}
+        try { wakeLock?.release() } catch (_: Exception) {}
+        super.onDestroy()
     }
 
-    override fun onDestroy() {
-        stopMonitoring()
-        super.onDestroy()
+    override fun onBind(intent: Intent?): IBinder? = null
+}
+
+class AacEncoder(file: File, sampleRate: Int) {
+    private val muxer = MediaMuxer(file.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+    private val codec: MediaCodec
+    private val info = MediaCodec.BufferInfo()
+    private var trackIdx = -1
+    private var started = false
+
+    init {
+        val fmt = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, sampleRate, 1).apply {
+            setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
+            setInteger(MediaFormat.KEY_BIT_RATE, 128000)
+            setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16384)
+        }
+        codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
+        codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        codec.start()
+    }
+
+    fun encode(pcm: ShortArray, count: Int) {
+        val idx = codec.dequeueInputBuffer(10_000)
+        if (idx >= 0) {
+            val ib = codec.getInputBuffer(idx) ?: return
+            ib.clear()
+            val bb = ByteBuffer.allocate(count * 2).order(ByteOrder.LITTLE_ENDIAN)
+            for (i in 0 until count) bb.putShort(pcm[i])
+            bb.flip()
+            ib.put(bb)
+            codec.queueInputBuffer(idx, 0, count * 2, System.nanoTime() / 1000, 0)
+        }
+        drain(false)
+    }
+
+    private fun drain(eos: Boolean) {
+        while (true) {
+            val oi = codec.dequeueOutputBuffer(info, if (eos) 10_000 else 0)
+            when {
+                oi == MediaCodec.INFO_TRY_AGAIN_LATER -> return
+                oi == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                    trackIdx = muxer.addTrack(codec.outputFormat)
+                    muxer.start()
+                    started = true
+                }
+                oi >= 0 -> {
+                    val ob = codec.getOutputBuffer(oi) ?: continue
+                    if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) info.size = 0
+                    if (info.size > 0 && started) {
+                        ob.position(info.offset)
+                        ob.limit(info.offset + info.size)
+                        muxer.writeSampleData(trackIdx, ob, info)
+                    }
+                    codec.releaseOutputBuffer(oi, false)
+                    if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) return
+                }
+            }
+        }
+    }
+
+    fun finish() {
+        try {
+            val idx = codec.dequeueInputBuffer(10_000)
+            if (idx >= 0)
+                codec.queueInputBuffer(idx, 0, 0, System.nanoTime() / 1000, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+            drain(true)
+        } catch (_: Exception) {}
+        try { codec.stop() } catch (_: Exception) {}
+        try { codec.release() } catch (_: Exception) {}
+        try { if (started) muxer.stop() } catch (_: Exception) {}
+        try { muxer.release() } catch (_: Exception) {}
     }
 }
