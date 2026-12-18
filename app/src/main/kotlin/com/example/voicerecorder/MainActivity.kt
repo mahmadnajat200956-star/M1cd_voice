@@ -1,6 +1,7 @@
 package com.example.voicerecorder
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.content.BroadcastReceiver
 import android.content.ContentUris
 import android.content.Context
@@ -13,56 +14,34 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
-import android.view.LayoutInflater
-import android.view.View
-import android.view.ViewGroup
-import android.widget.Button
-import android.widget.SeekBar
-import android.widget.TextView
-import android.widget.Toast
+import android.webkit.JavascriptInterface
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
-import androidx.recyclerview.widget.LinearLayoutManager
-import androidx.recyclerview.widget.RecyclerView
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-data class RecordingItem(
-    val id: Long,
-    val name: String,
-    val dateLabel: String,
-    val uri: Uri,
-    val sizeKb: Long
-)
-
 class MainActivity : AppCompatActivity() {
 
-    private lateinit var statusBadge: TextView
-    private lateinit var countBadge: TextView
-    private lateinit var toggleBtn: Button
-    private lateinit var thresholdSeek: SeekBar
-    private lateinit var silenceSeek: SeekBar
-    private lateinit var thresholdValue: TextView
-    private lateinit var silenceValue: TextView
-    private lateinit var recycler: RecyclerView
-    private lateinit var emptyView: TextView
-
-    private var isMonitoring = false
+    private lateinit var webView: WebView
     private var mediaPlayer: MediaPlayer? = null
-    private var playingId: Long? = null
-    private val items = mutableListOf<RecordingItem>()
-    private lateinit var adapter: RecordingsAdapter
+    private var pendingThreshold = 1200
+    private var pendingSilenceMs = 2000L
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { grants ->
         if (grants[Manifest.permission.RECORD_AUDIO] == true) {
-            startRecorderService()
+            launchService(pendingThreshold, pendingSilenceMs)
         } else {
-            statusBadge.text = "تم رفض إذن الميكروفون"
+            pushEventToJs("onError", JSONObject().put("message", "تم رفض إذن الميكروفون"))
         }
     }
 
@@ -70,64 +49,45 @@ class MainActivity : AppCompatActivity() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
                 VoiceRecorderService.ACTION_STATUS -> {
-                    val text = intent.getStringExtra("status") ?: return
-                    val active = intent.getBooleanExtra("active", false)
-                    isMonitoring = active
-                    statusBadge.text = text
-                    toggleBtn.text = if (active) "إيقاف المراقبة" else "بدء المراقبة"
+                    val payload = JSONObject()
+                        .put("status", intent.getStringExtra("status") ?: "")
+                        .put("active", intent.getBooleanExtra("active", false))
+                        .put("count", intent.getIntExtra("count", 0))
+                    pushEventToJs("onStatus", payload)
                 }
                 VoiceRecorderService.ACTION_RECORDING_SAVED -> {
-                    loadRecordings()
+                    pushEventToJs(
+                        "onRecordingsUpdated",
+                        JSONObject().put("recordings", queryRecordingsJson())
+                    )
                 }
             }
         }
     }
 
+    @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContentView(R.layout.activity_main)
 
-        statusBadge = findViewById(R.id.statusBadge)
-        countBadge = findViewById(R.id.countBadge)
-        toggleBtn = findViewById(R.id.toggleBtn)
-        thresholdSeek = findViewById(R.id.thresholdSeek)
-        silenceSeek = findViewById(R.id.silenceSeek)
-        thresholdValue = findViewById(R.id.thresholdValue)
-        silenceValue = findViewById(R.id.silenceValue)
-        recycler = findViewById(R.id.recordingsRecycler)
-        emptyView = findViewById(R.id.emptyView)
-
-        thresholdSeek.max = 7000
-        thresholdSeek.progress = 1200
-        thresholdValue.text = "1200"
-
-        silenceSeek.max = 5000
-        silenceSeek.progress = 2000
-        silenceValue.text = "2.0 ث"
-
-        thresholdSeek.setOnSeekBarChangeListener(simpleSeek { p ->
-            thresholdValue.text = "${p.coerceAtLeast(300)}"
-        })
-        silenceSeek.setOnSeekBarChangeListener(simpleSeek { p ->
-            val ms = p.coerceAtLeast(800)
-            silenceValue.text = String.format(Locale.US, "%.1f ث", ms / 1000f)
-        })
-
-        adapter = RecordingsAdapter(
-            onPlay = { togglePlay(it) },
-            onShare = { shareRecording(it) },
-            onDelete = { deleteRecording(it) }
-        )
-        recycler.layoutManager = LinearLayoutManager(this)
-        recycler.adapter = adapter
-
-        toggleBtn.setOnClickListener {
-            if (isMonitoring) stopRecorderService() else ensurePermissionsAndStart()
+        webView = WebView(this).apply {
+            setBackgroundColor(0xFF070B14.toInt())
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
+            settings.mediaPlaybackRequiresUserGesture = false
+            settings.allowFileAccess = true
+            settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+            webViewClient = object : WebViewClient() {
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    pushEventToJs(
+                        "onRecordingsUpdated",
+                        JSONObject().put("recordings", queryRecordingsJson())
+                    )
+                }
+            }
+            addJavascriptInterface(NativeBridge(), "AndroidBridge")
+            loadUrl("file:///android_asset/index.html")
         }
-
-        findViewById<Button>(R.id.refreshBtn).setOnClickListener {
-            loadRecordings()
-        }
+        setContentView(webView)
     }
 
     override fun onResume() {
@@ -142,7 +102,7 @@ class MainActivity : AppCompatActivity() {
             @Suppress("UnspecifiedRegisterReceiverFlag")
             registerReceiver(receiver, filter)
         }
-        loadRecordings()
+        pushEventToJs("onRecordingsUpdated", JSONObject().put("recordings", queryRecordingsJson()))
     }
 
     override fun onPause() {
@@ -151,11 +111,15 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
-        stopPlayer()
+        stopAudio()
+        webView.destroy()
         super.onDestroy()
     }
 
-    private fun ensurePermissionsAndStart() {
+    private fun ensurePermissionsAndStart(threshold: Int, silenceMs: Long) {
+        pendingThreshold = threshold
+        pendingSilenceMs = silenceMs
+
         val needed = mutableListOf(Manifest.permission.RECORD_AUDIO)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             needed.add(Manifest.permission.POST_NOTIFICATIONS)
@@ -165,44 +129,32 @@ class MainActivity : AppCompatActivity() {
             ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
         }
         if (missing.isEmpty()) {
-            startRecorderService()
+            launchService(threshold, silenceMs)
         } else {
             permissionLauncher.launch(missing.toTypedArray())
         }
     }
 
-    private fun startRecorderService() {
-        val threshold = thresholdSeek.progress.coerceAtLeast(300)
-        val silenceMs = silenceSeek.progress.coerceAtLeast(800).toLong()
+    private fun launchService(threshold: Int, silenceMs: Long) {
         val intent = Intent(this, VoiceRecorderService::class.java).apply {
             action = VoiceRecorderService.ACTION_START
             putExtra(VoiceRecorderService.EXTRA_THRESHOLD, threshold)
             putExtra(VoiceRecorderService.EXTRA_SILENCE_MS, silenceMs)
         }
         ContextCompat.startForegroundService(this, intent)
-        isMonitoring = true
-        statusBadge.text = "يراقب الغرفة (خلفية)"
-        toggleBtn.text = "إيقاف المراقبة"
     }
 
-    private fun stopRecorderService() {
+    private fun stopServiceRecording() {
         val intent = Intent(this, VoiceRecorderService::class.java).apply {
             action = VoiceRecorderService.ACTION_STOP
         }
         startService(intent)
-        isMonitoring = false
-        statusBadge.text = "في وضع الاستعداد"
-        toggleBtn.text = "بدء المراقبة"
-        loadRecordings()
     }
 
-    private fun formatDate(millis: Long): String {
+    private fun queryRecordingsJson(): JSONArray {
+        val arr = JSONArray()
         val fmt = SimpleDateFormat("yyyy/MM/dd • hh:mm:ss a", Locale.US)
-        return fmt.format(Date(millis))
-    }
 
-    private fun loadRecordings() {
-        items.clear()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val projection = arrayOf(
                 MediaStore.Audio.Media._ID,
@@ -210,153 +162,4 @@ class MainActivity : AppCompatActivity() {
                 MediaStore.Audio.Media.SIZE,
                 MediaStore.Audio.Media.DATE_ADDED
             )
-            val selection = "${MediaStore.Audio.Media.RELATIVE_PATH} LIKE ?"
-            val args = arrayOf("%SmartVoiceRecorder%")
-            contentResolver.query(
-                MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
-                projection,
-                selection,
-                args,
-                "${MediaStore.Audio.Media.DATE_ADDED} DESC"
-            )?.use { cursor ->
-                val idCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
-                val nameCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DISPLAY_NAME)
-                val sizeCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.SIZE)
-                val dateCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DATE_ADDED)
-                while (cursor.moveToNext()) {
-                    val id = cursor.getLong(idCol)
-                    val name = cursor.getString(nameCol)
-                    val sizeKb = (cursor.getLong(sizeCol) / 1024).coerceAtLeast(1)
-                    val dateMs = cursor.getLong(dateCol) * 1000L
-                    val uri = ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, id)
-                    items.add(RecordingItem(id, name, formatDate(dateMs), uri, sizeKb))
-                }
-            }
-        } else {
-            val dir = File(
-                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC),
-                "SmartVoiceRecorder"
-            )
-            dir.listFiles()?.sortedByDescending { it.lastModified() }?.forEach { file ->
-                items.add(
-                    RecordingItem(
-                        file.lastModified(),
-                        file.name,
-                        formatDate(file.lastModified()),
-                        Uri.fromFile(file),
-                        (file.length() / 1024).coerceAtLeast(1)
-                    )
-                )
-            }
-        }
-
-        countBadge.text = "${items.size}"
-        emptyView.visibility = if (items.isEmpty()) View.VISIBLE else View.GONE
-        adapter.submit(items)
-    }
-
-    private fun togglePlay(item: RecordingItem) {
-        if (playingId == item.id) {
-            stopPlayer()
-            adapter.setPlaying(null)
-            return
-        }
-        stopPlayer()
-        try {
-            mediaPlayer = MediaPlayer().apply {
-                setDataSource(this@MainActivity, item.uri)
-                prepare()
-                start()
-                setOnCompletionListener {
-                    stopPlayer()
-                    adapter.setPlaying(null)
-                }
-            }
-            playingId = item.id
-            adapter.setPlaying(item.id)
-        } catch (e: Exception) {
-            Toast.makeText(this, "تعذر تشغيل الملف: ${e.message}", Toast.LENGTH_SHORT).show()
-        }
-    }
-
-    private fun stopPlayer() {
-        try { mediaPlayer?.stop() } catch (_: Exception) {}
-        try { mediaPlayer?.release() } catch (_: Exception) {}
-        mediaPlayer = null
-        playingId = null
-    }
-
-    private fun shareRecording(item: RecordingItem) {
-        val shareIntent = Intent(Intent.ACTION_SEND).apply {
-            type = "audio/mp4"
-            putExtra(Intent.EXTRA_STREAM, item.uri)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-        startActivity(Intent.createChooser(shareIntent, "مشاركة التسجيل"))
-    }
-
-    private fun deleteRecording(item: RecordingItem) {
-        if (playingId == item.id) stopPlayer()
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                contentResolver.delete(item.uri, null, null)
-            } else {
-                File(item.uri.path ?: "").delete()
-            }
-            loadRecordings()
-        } catch (e: Exception) {
-            Toast.makeText(this, "تعذر الحذف: ${e.message}", Toast.LENGTH_SHORT).show()
-        }
-    }
-
-    private fun simpleSeek(onChanged: (Int) -> Unit) = object : SeekBar.OnSeekBarChangeListener {
-        override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) = onChanged(progress)
-        override fun onStartTrackingTouch(seekBar: SeekBar?) {}
-        override fun onStopTrackingTouch(seekBar: SeekBar?) {}
-    }
-}
-
-class RecordingsAdapter(
-    private val onPlay: (RecordingItem) -> Unit,
-    private val onShare: (RecordingItem) -> Unit,
-    private val onDelete: (RecordingItem) -> Unit
-) : RecyclerView.Adapter<RecordingsAdapter.VH>() {
-
-    private var data: List<RecordingItem> = emptyList()
-    private var playingId: Long? = null
-
-    fun submit(list: List<RecordingItem>) {
-        data = list
-        notifyDataSetChanged()
-    }
-
-    fun setPlaying(id: Long?) {
-        playingId = id
-        notifyDataSetChanged()
-    }
-
-    override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH {
-        val v = LayoutInflater.from(parent.context).inflate(R.layout.item_recording, parent, false)
-        return VH(v)
-    }
-
-    override fun onBindViewHolder(holder: VH, position: Int) {
-        val item = data[position]
-        holder.name.text = item.name
-        holder.meta.text = "${item.dateLabel} • ${item.sizeKb} KB"
-        holder.playBtn.text = if (playingId == item.id) "إيقاف" else "تشغيل"
-        holder.playBtn.setOnClickListener { onPlay(item) }
-        holder.shareBtn.setOnClickListener { onShare(item) }
-        holder.deleteBtn.setOnClickListener { onDelete(item) }
-    }
-
-    override fun getItemCount(): Int = data.size
-
-    class VH(view: View) : RecyclerView.ViewHolder(view) {
-        val name: TextView = view.findViewById(R.id.recName)
-        val meta: TextView = view.findViewById(R.id.recMeta)
-        val playBtn: Button = view.findViewById(R.id.playBtn)
-        val shareBtn: Button = view.findViewById(R.id.shareBtn)
-        val deleteBtn: Button = view.findViewById(R.id.deleteBtn)
-    }
-}
+            contentResolver.query
