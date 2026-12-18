@@ -26,10 +26,14 @@ import androidx.core.content.ContextCompat
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 data class RecordingItem(
     val id: Long,
     val name: String,
+    val dateLabel: String,
     val uri: Uri,
     val sizeKb: Long
 )
@@ -62,14 +66,20 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private val statusReceiver = object : BroadcastReceiver() {
+    private val receiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            val text = intent?.getStringExtra("status") ?: return
-            val active = intent.getBooleanExtra("active", false)
-            isMonitoring = active
-            statusBadge.text = text
-            toggleBtn.text = if (active) "إيقاف المراقبة" else "بدء المراقبة"
-            loadRecordings()
+            when (intent?.action) {
+                VoiceRecorderService.ACTION_STATUS -> {
+                    val text = intent.getStringExtra("status") ?: return
+                    val active = intent.getBooleanExtra("active", false)
+                    isMonitoring = active
+                    statusBadge.text = text
+                    toggleBtn.text = if (active) "إيقاف المراقبة" else "بدء المراقبة"
+                }
+                VoiceRecorderService.ACTION_RECORDING_SAVED -> {
+                    loadRecordings()
+                }
+            }
         }
     }
 
@@ -87,21 +97,20 @@ class MainActivity : AppCompatActivity() {
         recycler = findViewById(R.id.recordingsRecycler)
         emptyView = findViewById(R.id.emptyView)
 
-        thresholdSeek.max = 8000
-        thresholdSeek.progress = 1400
-        thresholdValue.text = "1400"
+        thresholdSeek.max = 7000
+        thresholdSeek.progress = 1200
+        thresholdValue.text = "1200"
 
         silenceSeek.max = 5000
         silenceSeek.progress = 2000
         silenceValue.text = "2.0 ث"
 
         thresholdSeek.setOnSeekBarChangeListener(simpleSeek { p ->
-            val v = p.coerceAtLeast(400)
-            thresholdValue.text = "$v"
+            thresholdValue.text = "${p.coerceAtLeast(300)}"
         })
         silenceSeek.setOnSeekBarChangeListener(simpleSeek { p ->
-            val ms = p.coerceAtLeast(1000)
-            silenceValue.text = String.format("%.1f ث", ms / 1000f)
+            val ms = p.coerceAtLeast(800)
+            silenceValue.text = String.format(Locale.US, "%.1f ث", ms / 1000f)
         })
 
         adapter = RecordingsAdapter(
@@ -113,11 +122,7 @@ class MainActivity : AppCompatActivity() {
         recycler.adapter = adapter
 
         toggleBtn.setOnClickListener {
-            if (isMonitoring) {
-                stopRecorderService()
-            } else {
-                ensurePermissionsAndStart()
-            }
+            if (isMonitoring) stopRecorderService() else ensurePermissionsAndStart()
         }
 
         findViewById<Button>(R.id.refreshBtn).setOnClickListener {
@@ -127,22 +132,22 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        val filter = IntentFilter(VoiceRecorderService.ACTION_STATUS)
+        val filter = IntentFilter().apply {
+            addAction(VoiceRecorderService.ACTION_STATUS)
+            addAction(VoiceRecorderService.ACTION_RECORDING_SAVED)
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            registerReceiver(statusReceiver, filter, RECEIVER_NOT_EXPORTED)
+            registerReceiver(receiver, filter, RECEIVER_NOT_EXPORTED)
         } else {
             @Suppress("UnspecifiedRegisterReceiverFlag")
-            registerReceiver(statusReceiver, filter)
+            registerReceiver(receiver, filter)
         }
         loadRecordings()
     }
 
     override fun onPause() {
         super.onPause()
-        try {
-            unregisterReceiver(statusReceiver)
-        } catch (_: Exception) {
-        }
+        try { unregisterReceiver(receiver) } catch (_: Exception) {}
     }
 
     override fun onDestroy() {
@@ -167,8 +172,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startRecorderService() {
-        val threshold = thresholdSeek.progress.coerceAtLeast(400)
-        val silenceMs = silenceSeek.progress.coerceAtLeast(1000).toLong()
+        val threshold = thresholdSeek.progress.coerceAtLeast(300)
+        val silenceMs = silenceSeek.progress.coerceAtLeast(800).toLong()
         val intent = Intent(this, VoiceRecorderService::class.java).apply {
             action = VoiceRecorderService.ACTION_START
             putExtra(VoiceRecorderService.EXTRA_THRESHOLD, threshold)
@@ -176,7 +181,7 @@ class MainActivity : AppCompatActivity() {
         }
         ContextCompat.startForegroundService(this, intent)
         isMonitoring = true
-        statusBadge.text = "يراقب الصوت (خلفية)"
+        statusBadge.text = "يراقب الغرفة (خلفية)"
         toggleBtn.text = "إيقاف المراقبة"
     }
 
@@ -191,13 +196,19 @@ class MainActivity : AppCompatActivity() {
         loadRecordings()
     }
 
+    private fun formatDate(millis: Long): String {
+        val fmt = SimpleDateFormat("yyyy/MM/dd • hh:mm:ss a", Locale.US)
+        return fmt.format(Date(millis))
+    }
+
     private fun loadRecordings() {
         items.clear()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val projection = arrayOf(
                 MediaStore.Audio.Media._ID,
                 MediaStore.Audio.Media.DISPLAY_NAME,
-                MediaStore.Audio.Media.SIZE
+                MediaStore.Audio.Media.SIZE,
+                MediaStore.Audio.Media.DATE_ADDED
             )
             val selection = "${MediaStore.Audio.Media.RELATIVE_PATH} LIKE ?"
             val args = arrayOf("%SmartVoiceRecorder%")
@@ -211,12 +222,14 @@ class MainActivity : AppCompatActivity() {
                 val idCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
                 val nameCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DISPLAY_NAME)
                 val sizeCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.SIZE)
+                val dateCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DATE_ADDED)
                 while (cursor.moveToNext()) {
                     val id = cursor.getLong(idCol)
                     val name = cursor.getString(nameCol)
                     val sizeKb = (cursor.getLong(sizeCol) / 1024).coerceAtLeast(1)
+                    val dateMs = cursor.getLong(dateCol) * 1000L
                     val uri = ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, id)
-                    items.add(RecordingItem(id, name, uri, sizeKb))
+                    items.add(RecordingItem(id, name, formatDate(dateMs), uri, sizeKb))
                 }
             }
         } else {
@@ -225,13 +238,21 @@ class MainActivity : AppCompatActivity() {
                 "SmartVoiceRecorder"
             )
             dir.listFiles()?.sortedByDescending { it.lastModified() }?.forEach { file ->
-                items.add(RecordingItem(file.lastModified(), file.name, Uri.fromFile(file), file.length() / 1024))
+                items.add(
+                    RecordingItem(
+                        file.lastModified(),
+                        file.name,
+                        formatDate(file.lastModified()),
+                        Uri.fromFile(file),
+                        (file.length() / 1024).coerceAtLeast(1)
+                    )
+                )
             }
         }
 
         countBadge.text = "${items.size}"
         emptyView.visibility = if (items.isEmpty()) View.VISIBLE else View.GONE
-        adapter.notifyDataSetChanged()
+        adapter.submit(items)
     }
 
     private fun togglePlay(item: RecordingItem) {
@@ -259,11 +280,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun stopPlayer() {
-        try {
-            mediaPlayer?.stop()
-            mediaPlayer?.release()
-        } catch (_: Exception) {
-        }
+        try { mediaPlayer?.stop() } catch (_: Exception) {}
+        try { mediaPlayer?.release() } catch (_: Exception) {}
         mediaPlayer = null
         playingId = null
     }
@@ -325,7 +343,7 @@ class RecordingsAdapter(
     override fun onBindViewHolder(holder: VH, position: Int) {
         val item = data[position]
         holder.name.text = item.name
-        holder.meta.text = "${item.sizeKb} KB • MP4"
+        holder.meta.text = "${item.dateLabel} • ${item.sizeKb} KB"
         holder.playBtn.text = if (playingId == item.id) "إيقاف" else "تشغيل"
         holder.playBtn.setOnClickListener { onPlay(item) }
         holder.shareBtn.setOnClickListener { onShare(item) }
